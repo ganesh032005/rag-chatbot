@@ -1,0 +1,21 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 HF_HOME=/app/.cache/huggingface
+WORKDIR /app
+
+# CPU-only torch keeps the image ~2 GB smaller than the default CUDA build
+RUN pip install torch --index-url https://download.pytorch.org/whl/cpu
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+# Bake the embedding model into the image so containers start without downloading it
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
+
+COPY ragbot ./ragbot
+COPY app.py api.py cli.py ./
+
+VOLUME /app/chroma_db
+EXPOSE 8501 8000
+
+# Default: Streamlit UI. For the API:  docker run ... ragbot uvicorn api:app --host 0.0.0.0
+CMD ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501"]

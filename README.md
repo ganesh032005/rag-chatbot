@@ -2,6 +2,8 @@
 
 A conversational retrieval-augmented generation (RAG) app that answers questions about your PDFs, Word files and notes, **cites the exact page** each claim comes from, and remembers what you were talking about.
 
+**Live demo:** https://rag-chatbot-bkzrhn3bfq3aitcze3ajnr.streamlit.app (hosted on Streamlit Community Cloud; the app may need a minute to wake up, and uploaded documents reset when it restarts)
+
 **Stack:** ChromaDB · sentence-transformers · LangChain · Groq (or local Ollama) · Streamlit · FastAPI
 
 ## Features

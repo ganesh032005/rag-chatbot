@@ -17,7 +17,9 @@ __all__ = [
 
 def options_from(settings: Settings, **overrides) -> RetrievalOptions:
     opts = RetrievalOptions(
-        top_k=settings.top_k, fetch_k=settings.fetch_k, hybrid=settings.hybrid, rerank=settings.rerank
+        top_k=settings.top_k, fetch_k=settings.fetch_k, hybrid=settings.hybrid, rerank=settings.rerank,
+        relevance_check=settings.relevance_check, confident_similarity=settings.confident_similarity,
+        min_rerank_score=settings.min_rerank_score,
     )
     for k, v in overrides.items():
         if v is not None:

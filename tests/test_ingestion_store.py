@@ -1,9 +1,10 @@
 import io
 
 import pytest
-from conftest import COOKING_TEXT, ML_TEXT, make_pdf
+from conftest import COOKING_TEXT, ML_TEXT, HashEmbedder, make_pdf
 
 from ragbot.ingestion import UnsupportedFileError, chunk_document, parse_file
+from ragbot.store import DocumentStore
 
 
 def test_pdf_pages_are_numbered():
@@ -41,6 +42,28 @@ def test_chunking_respects_size_and_overlap():
     assert tail in chunks[1].text  # overlap carries context across chunk boundaries
 
 
+def test_chunks_fit_the_embedding_models_token_limit():
+    words = [f"w{i}" for i in range(500)]
+    doc = parse_file("dense.txt", " ".join(words).encode())
+    chunks = chunk_document(doc, 1000, 200, max_tokens=40, count_tokens=lambda t: len(t.split()))
+    assert all(len(c.text.split()) <= 40 for c in chunks)
+    assert {w for c in chunks for w in c.text.split()} == set(words)  # nothing lost
+
+
+def test_store_passes_the_embedder_limit_to_the_chunker(tmp_path):
+    embedder = HashEmbedder()
+    embedder.max_tokens = 10
+    store = DocumentStore(tmp_path / "db", "test", embedder)
+    store.ingest("ml.txt", ML_TEXT.encode())
+    assert all(embedder.count_tokens(c.text) <= 10 for c in store.all_chunks())
+
+
+@pytest.mark.parametrize("name", ["broken.pdf", "broken.docx"])
+def test_damaged_files_are_rejected_cleanly(name):
+    with pytest.raises(UnsupportedFileError, match="damaged"):
+        parse_file(name, b"this is not a real document")
+
+
 def test_filename_path_components_are_stripped():
     assert parse_file("../../etc/evil.txt", b"hello").filename == "evil.txt"
 
@@ -52,6 +75,41 @@ def test_ingest_is_idempotent(store):
     assert not first.duplicate and second.duplicate
     assert second.document.doc_id == first.document.doc_id
     assert store.count() == n  # the old version of this app duplicated every chunk here
+
+
+class FailsOnSecondBatch(HashEmbedder):
+    calls = 0
+
+    def embed_documents(self, texts):
+        self.calls += 1
+        if self.calls == 2:
+            raise RuntimeError("out of memory")
+        return super().embed_documents(texts)
+
+
+def test_failed_ingest_leaves_nothing_behind_and_can_be_retried(tmp_path):
+    store = DocumentStore(tmp_path / "db", "test", FailsOnSecondBatch())
+    data = " ".join(f"word{i}" for i in range(3000)).encode()  # more than one batch of chunks
+    with pytest.raises(RuntimeError):
+        store.ingest("big.txt", data, 60, 0)
+    assert store.count() == 0
+
+    retry = store.ingest("big.txt", data, 60, 0)
+    assert not retry.duplicate and store.count() == retry.document.num_chunks > 256
+
+
+def test_half_saved_document_is_repaired_on_next_upload(store):
+    first = store.ingest("ml.txt", ML_TEXT.encode(), 100, 0).document
+    store._col.delete(ids=[f"{first.doc_id}:1"])  # as if the process was killed while saving
+    again = store.ingest("ml.txt", ML_TEXT.encode(), 100, 0)
+    assert not again.duplicate and store.count() == first.num_chunks
+
+
+def test_documents_saved_by_older_versions_still_count_as_duplicates(store):
+    doc = parse_file("ml.txt", ML_TEXT.encode())
+    store._col.add(ids=[f"{doc.doc_id}:0"], documents=["old"], embeddings=[store.embedder.embed_query("old")],
+                   metadatas=[{"doc_id": doc.doc_id, "source": "ml.txt", "num_pages": 1, "added_at": ""}])
+    assert store.ingest("ml.txt", ML_TEXT.encode()).duplicate
 
 
 def test_list_and_delete_documents(store):

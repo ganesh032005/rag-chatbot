@@ -30,8 +30,14 @@ class Settings(BaseSettings):
     top_k: int = Field(5, ge=1, le=20, description="Chunks passed to the LLM")
     fetch_k: int = Field(20, ge=1, le=100, description="Candidates per retriever before fusion")
     hybrid: bool = True  # BM25 + vector search fused with reciprocal rank fusion
-    rerank: bool = False  # cross-encoder reranking (downloads a ~90MB model on first use)
+    rerank: bool = False  # reorder the shortlist with the cross-encoder below (~90MB download)
     rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    # Off-topic questions get "couldn't find anything" instead of unrelated passages.
+    # Clear matches pass on cosine similarity; doubtful ones are judged by rerank_model.
+    # The two cut-offs were measured for the default models: re-tune them if you change those.
+    relevance_check: bool = True
+    confident_similarity: float = 0.35
+    min_rerank_score: float = -10.0
 
     # --- generation --------------------------------------------------------
     llm_provider: Literal["groq", "ollama"] = "groq"

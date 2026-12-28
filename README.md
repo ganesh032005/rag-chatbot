@@ -10,14 +10,15 @@ A conversational retrieval-augmented generation (RAG) app that answers questions
 
 | | |
 |---|---|
-| **Document library** | Upload many PDF / DOCX / MD / TXT files; list, scope, and delete them. Files are identified by content hash, so re-uploading never creates duplicate chunks. |
+| **Document library** | Upload many PDF / DOCX / MD / TXT files; list, scope, and delete them. Files are identified by content hash, so re-uploading never creates duplicate chunks, and a failed upload never leaves half a file behind. |
 | **Hybrid retrieval** | Dense vector search + BM25 keyword search, merged with Reciprocal Rank Fusion. Catches both paraphrases *and* exact terms (acronyms, names, formulas). |
-| **Cross-encoder reranking** | Optional second stage that rescores the shortlist by reading query and passage together. Noticeably better answers; toggle in the UI or `RERANK=true`. |
+| **Cross-encoder reranking** | Optional second stage that rescores the shortlist by reading query and passage together. Slower on a CPU; toggle in the UI or `RERANK=true`. |
 | **Conversational memory** | Follow-ups like *"what are its weaknesses?"* are rewritten into standalone queries (*"What are the weaknesses of k-means?"*) before searching. |
-| **Grounded, cited answers** | Every claim is cited inline `[1]`, `[2]` with file + page; the UI shows which retrieved passages were actually cited. Says "I don't know" when the documents don't cover it. |
+| **Grounded, cited answers** | Every claim is cited inline `[1]`, `[2]` with file + page; the UI shows which retrieved passages were actually cited, ignoring citation numbers the LLM made up. |
+| **Off-topic check** | Questions the documents don't cover get a clear "couldn't find anything" instead of unrelated passages. Clear matches pass on vector similarity; doubtful ones are judged by the cross-encoder. |
 | **Streaming** | Tokens stream in the UI, the CLI, and over Server-Sent Events in the API. |
 | **Three interfaces** | Streamlit UI, REST API (OpenAPI docs at `/docs`), and a CLI. |
-| **Tested** | 31 offline tests (fake embedder + scripted LLM); no API key or model download needed. |
+| **Tested** | 44 offline tests (fake embedder + scripted LLM); no API key or model download needed. |
 
 ## How it works
 
@@ -26,7 +27,8 @@ upload ─► parse (per page) ─► chunk ─► embed ─► ChromaDB   (id =
 
 question ─► condense with chat history ─► ┬─ vector search (top 20) ─┐
                                           └─ BM25 search   (top 20) ─┴─► RRF fusion
-          ─► [cross-encoder rerank] ─► top-k numbered passages ─► LLM ─► streamed answer + citations
+          ─► [cross-encoder rerank] ─► off-topic check
+          ─► top-k numbered passages ─► LLM ─► streamed answer + citations
 ```
 
 ## Quick start
@@ -84,7 +86,8 @@ Everything lives in [`ragbot/config.py`](ragbot/config.py) and can be set via en
 - `LLM_MODEL`: default `openai/gpt-oss-20b`. Groq retires models regularly; list the ones your key can use with `python -c "from groq import Groq; print([m.id for m in Groq().models.list().data])"`.
 - `LLM_PROVIDER=ollama` + `LLM_MODEL=llama3.2`: run fully offline (`pip install langchain-ollama`).
 - `TOP_K`, `FETCH_K`, `HYBRID`, `RERANK`: retrieval tuning.
-- `CHUNK_SIZE`, `CHUNK_OVERLAP`: apply to newly ingested documents.
+- `RELEVANCE_CHECK`: on by default; downloads the ~90 MB cross-encoder the first time a question is doubtful. `CONFIDENT_SIMILARITY` and `MIN_RERANK_SCORE` are its cut-offs. They were measured for the default models, so re-tune them if you change `EMBED_MODEL` or `RERANK_MODEL`.
+- `CHUNK_SIZE`, `CHUNK_OVERLAP`: in characters, for newly ingested documents. Chunks are also kept within the embedding model's token limit, so dense text gets smaller chunks.
 
 ## Project layout
 
@@ -106,4 +109,6 @@ tests/           pytest suite: pip install -r requirements-dev.txt && pytest
 
 - Documents are stored in the `documents` collection of `chroma_db/`. The v1 app's `langchain` collection is ignored and can be deleted.
 - The library is shared by everyone using the same deployment; API chat sessions are kept in memory and reset on restart.
+- Documents indexed before the token limit was added keep their old chunks. Delete and re-upload them to benefit.
+- Very general questions ("who is the author?", "tell me more") may be treated as off-topic, because no single passage answers them.
 - Scanned PDFs without a text layer are rejected; run OCR first.

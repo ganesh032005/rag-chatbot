@@ -78,7 +78,7 @@ class Answer:
 
     @property
     def cited_sources(self) -> list[Source]:
-        cited = cited_indices(self.answer)
+        cited = cited_indices(self.answer, len(self.sources))
         return [s for s in self.sources if s.index in cited]
 
     def to_dict(self) -> dict:
@@ -87,7 +87,7 @@ class Answer:
             "standalone_question": self.standalone_question,
             "answer": self.answer,
             "sources": [s.to_dict() for s in self.sources],
-            "cited": sorted(cited_indices(self.answer)),
+            "cited": sorted(cited_indices(self.answer, len(self.sources))),
         }
 
 
@@ -99,8 +99,9 @@ class StreamingAnswer:
     tokens: Iterator[str]
 
 
-def cited_indices(text: str) -> set[int]:
-    return {int(n) for n in _CITATION.findall(text)}
+def cited_indices(text: str, num_sources: int) -> set[int]:
+    """Passage numbers cited in ``text``, ignoring any the LLM made up."""
+    return {n for n in map(int, _CITATION.findall(text)) if 1 <= n <= num_sources}
 
 
 def to_messages(history: list[dict] | None, limit: int) -> list[BaseMessage]:

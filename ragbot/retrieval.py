@@ -5,9 +5,13 @@ clustering) but weak on exact terms, acronyms and identifiers; BM25 is the
 opposite. Reciprocal Rank Fusion combines both rankings without needing their
 scores to be on the same scale. A cross-encoder can then rescore the shortlist
 by reading query and passage together, which is slower but more precise.
+
+Vector search always returns its nearest chunks, however far away they are, so a
+relevance check decides whether the question is covered by the documents at all.
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 import threading
@@ -16,6 +20,9 @@ from dataclasses import dataclass
 
 from .ingestion import Chunk
 from .store import DocumentStore, ScoredChunk
+
+_log = logging.getLogger(__name__)
+_CHECK_N = 5  # passages the cross-encoder reads to judge a doubtful question
 
 _TOKEN = re.compile(r"[a-z0-9]+")
 _STOPWORDS = frozenset(
@@ -105,6 +112,9 @@ class RetrievalOptions:
     fetch_k: int = 20
     hybrid: bool = True
     rerank: bool = False
+    relevance_check: bool = True
+    confident_similarity: float = 0.35
+    min_rerank_score: float = -10.0
 
 
 class HybridRetriever:
@@ -132,6 +142,33 @@ class HybridRetriever:
             candidates = reciprocal_rank_fusion([dense, sparse])
         else:
             candidates = dense
+        best = None
         if opts.rerank and self.reranker is not None:
-            return self.reranker.rerank(query, candidates[: opts.fetch_k], opts.top_k)
+            candidates = self.reranker.rerank(query, candidates[: opts.fetch_k], opts.top_k)
+            best = candidates[0].score if candidates else None
+        if opts.relevance_check and not self._is_relevant(query, dense, candidates, best, opts):
+            return []
         return candidates[: opts.top_k]
+
+    def _is_relevant(
+        self,
+        query: str,
+        dense: list[ScoredChunk],
+        candidates: list[ScoredChunk],
+        best: float | None,
+        opts: RetrievalOptions,
+    ) -> bool:
+        """Whether the documents cover the question. ``best`` is the top rerank score, if known."""
+        if not candidates:
+            return False
+        if dense and dense[0].score >= opts.confident_similarity:
+            return True  # clear match: skip the slower cross-encoder
+        if best is None:
+            if self.reranker is None:
+                return True
+            try:
+                best = self.reranker.rerank(query, candidates[:_CHECK_N], 1)[0].score
+            except Exception:  # e.g. model not downloaded and no internet: answer rather than fail
+                _log.warning("Relevance check skipped: could not run the reranker", exc_info=True)
+                return True
+        return best >= opts.min_rerank_score

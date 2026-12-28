@@ -27,11 +27,17 @@ class Settings(BaseSettings):
     chunk_overlap: int = 200
 
     # --- retrieval ---------------------------------------------------------
-    top_k: int = Field(5, ge=1, le=20, description="Chunks passed to the LLM")
+    top_k: int = Field(8, ge=1, le=20, description="Chunks passed to the LLM")
     fetch_k: int = Field(20, ge=1, le=100, description="Candidates per retriever before fusion")
     hybrid: bool = True  # BM25 + vector search fused with reciprocal rank fusion
-    rerank: bool = False  # cross-encoder reranking (downloads a ~90MB model on first use)
+    rerank: bool = False  # reorder the shortlist with the cross-encoder below (~90MB download)
     rerank_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    # Off-topic questions get "couldn't find anything" instead of unrelated passages.
+    # Clear matches pass on cosine similarity; doubtful ones are judged by rerank_model.
+    # The two cut-offs were measured for the default models: re-tune them if you change those.
+    relevance_check: bool = True
+    confident_similarity: float = 0.35
+    min_rerank_score: float = -10.0
 
     # --- generation --------------------------------------------------------
     llm_provider: Literal["groq", "ollama"] = "groq"
@@ -40,6 +46,16 @@ class Settings(BaseSettings):
     groq_api_key: str | None = None
     ollama_base_url: str = "http://localhost:11434"
     history_turns: int = Field(6, ge=0, description="Past messages used to rewrite follow-ups")
+
+    # --- web app (server/) -------------------------------------------------
+    app_name: str = "Ask Docs"
+    database_path: Path = Path("chroma_db/app.db")  # accounts, chats and document list
+    allow_signup: bool = True
+    session_days: int = Field(7, ge=1)
+    cookie_secure: bool = False  # always on for https requests; force it if a proxy hides https
+    chat_per_minute: int = Field(20, ge=1, description="Questions per user per minute")
+    max_documents: int = Field(50, ge=1, description="Documents per user")
+    log_level: str = "INFO"
 
 
 @lru_cache

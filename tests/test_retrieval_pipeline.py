@@ -2,7 +2,7 @@ from conftest import COOKING_TEXT, ML_TEXT, ScriptedLLM
 
 from ragbot.ingestion import Chunk
 from ragbot.pipeline import NO_CONTEXT_ANSWER, RAGPipeline, cited_indices
-from ragbot.retrieval import BM25Index, RetrievalOptions, reciprocal_rank_fusion
+from ragbot.retrieval import BM25Index, CrossEncoderReranker, HybridRetriever, RetrievalOptions, reciprocal_rank_fusion
 from ragbot.store import ScoredChunk
 
 
@@ -102,6 +102,51 @@ def test_doc_scope_restricts_sources(retriever):
     assert ans.sources and {s.source for s in ans.sources} == {"ml.txt"}
 
 
+class FixedReranker(CrossEncoderReranker):
+    """Gives every passage the same score, or fails if the score is None."""
+
+    def __init__(self, score):
+        super().__init__("fake")
+        self.score, self.calls = score, 0
+
+    def rerank(self, query, candidates, top_n):
+        self.calls += 1
+        if self.score is None:
+            raise OSError("model not available")
+        return [ScoredChunk(c.chunk, self.score) for c in candidates][:top_n]
+
+
+def test_off_topic_question_gets_no_sources_and_skips_llm(store):
+    store.ingest("ml.txt", ML_TEXT.encode(), 200, 20)
+    llm = ScriptedLLM()
+    for rerank in (False, True):
+        pipeline = RAGPipeline(HybridRetriever(store, FixedReranker(-11.0)), llm, RetrievalOptions(rerank=rerank))
+        ans = pipeline.answer("best hotels in Goa")
+        assert ans.answer == NO_CONTEXT_ANSWER and ans.sources == []
+    assert llm.calls == []
+
+
+def test_doubtful_question_passes_when_reranker_approves(store):
+    store.ingest("ml.txt", ML_TEXT.encode(), 200, 20)
+    assert HybridRetriever(store, FixedReranker(-5.0)).retrieve("zebra quantum", RetrievalOptions())
+
+
+def test_clear_match_skips_the_reranker(store):
+    store.ingest("ml.txt", ML_TEXT.encode(), 200, 20)
+    reranker = FixedReranker(-11.0)
+    hits = HybridRetriever(store, reranker).retrieve(
+        "clustering algorithm groups similar data points", RetrievalOptions())
+    assert hits and reranker.calls == 0
+
+
+def test_relevance_check_can_be_off_or_unavailable(store):
+    store.ingest("ml.txt", ML_TEXT.encode(), 200, 20)
+    off = RetrievalOptions(relevance_check=False)
+    assert HybridRetriever(store, FixedReranker(-11.0)).retrieve("zebra quantum", off)
+    assert HybridRetriever(store, FixedReranker(None)).retrieve("zebra quantum", RetrievalOptions())
+    assert HybridRetriever(store).retrieve("zebra quantum", RetrievalOptions())
+
+
 def test_empty_library_skips_llm(retriever):
     llm = ScriptedLLM()
     result = RAGPipeline(retriever, llm).stream("anything?")
@@ -116,5 +161,13 @@ def test_stream_yields_answer(retriever):
     assert "".join(result.tokens) == "K-means [1]."
 
 
+def test_other_citation_brackets_are_normalised(retriever):
+    retriever.store.ingest("ml.txt", ML_TEXT.encode(), 200, 20)
+    pipeline = RAGPipeline(retriever, ScriptedLLM(responses=["K-means 【1】."] * 2))
+    assert pipeline.answer("clustering algorithm?").answer == "K-means [1]."
+    assert "".join(pipeline.stream("clustering algorithm?").tokens) == "K-means [1]."
+
+
 def test_cited_indices():
-    assert cited_indices("a [1] b [2][3] c [12]") == {1, 2, 3, 12}
+    assert cited_indices("a [1] b [2][3] c [12]", 12) == {1, 2, 3, 12}
+    assert cited_indices("real [2], invented [9] and [0]", 5) == {2}

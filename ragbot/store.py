@@ -6,6 +6,7 @@ the same file is a no-op instead of silently duplicating every chunk.
 """
 from __future__ import annotations
 
+import copy
 import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Protocol
 
 import chromadb
+from chromadb.api import ClientAPI
 from chromadb.config import Settings as ChromaSettings
 
 from .ingestion import Chunk, chunk_document, parse_file
@@ -21,6 +23,9 @@ _BATCH = 256
 
 
 class Embedder(Protocol):
+    max_tokens: int | None  # longest text the model reads in full; None = no limit
+
+    def count_tokens(self, text: str) -> int: ...
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
     def embed_query(self, text: str) -> list[float]: ...
 
@@ -32,6 +37,15 @@ class SentenceTransformerEmbedder:
         from sentence_transformers import SentenceTransformer
 
         self.model = SentenceTransformer(model_name)
+        # A private copy: tokenizers are not safe to share between a thread that
+        # counts (no truncation) and one that embeds a query (truncation on).
+        self._tokenizer = copy.deepcopy(self.model.tokenizer)
+        limit = self.model.max_seq_length
+        special = self._tokenizer.num_special_tokens_to_add()  # e.g. [CLS] and [SEP]
+        self.max_tokens = limit - special if limit else None
+
+    def count_tokens(self, text: str) -> int:
+        return len(self._tokenizer.encode(text, add_special_tokens=False, truncation=False, verbose=False))
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self.model.encode(texts, normalize_embeddings=True, batch_size=32).tolist()
@@ -72,14 +86,27 @@ def doc_filter(doc_ids: list[str] | None) -> dict | None:
     return {"doc_id": {"$in": list(doc_ids)}}
 
 
+# Write the search index to disk on every change. By default Chroma waits for 1,000 chunks, but it
+# also drops indexes from memory when many collections are open. A small library dropped before it
+# was saved can never be searched again ("Error creating hnsw segment reader: Nothing found on
+# disk", seen in 1.5.9 with 40 collections). 2 is the smallest value Chroma accepts, so
+# vector_search() handles a single chunk itself. tests/test_ingestion_store.py covers this.
+_INDEX = {"hnsw:space": "cosine", "hnsw:batch_size": 2, "hnsw:sync_threshold": 2}
+
+
+def open_client(persist_dir: Path | str) -> ClientAPI:
+    return chromadb.PersistentClient(path=str(persist_dir), settings=ChromaSettings(anonymized_telemetry=False))
+
+
 class DocumentStore:
-    def __init__(self, persist_dir: Path | str, collection_name: str, embedder: Embedder):
+    def __init__(
+        self, persist_dir: Path | str, collection_name: str, embedder: Embedder, client: ClientAPI | None = None
+    ):
+        """Pass ``client`` to open several stores in the same folder."""
         self.embedder = embedder
-        self._client = chromadb.PersistentClient(
-            path=str(persist_dir), settings=ChromaSettings(anonymized_telemetry=False)
-        )
+        self._client = client or open_client(persist_dir)
         self._col = self._client.get_or_create_collection(
-            collection_name, metadata={"hnsw:space": "cosine"}, embedding_function=None
+            collection_name, metadata=_INDEX, embedding_function=None
         )
         self._lock = threading.Lock()
         self._version = 0  # bumped on every write; lets caches (BM25) know to rebuild
@@ -118,26 +145,40 @@ class DocumentStore:
 
     # ----------------------------------------------------------------- writes
     def ingest(self, filename: str, data: bytes, chunk_size: int = 1000, chunk_overlap: int = 200) -> IngestResult:
-        """Parse, chunk, embed and store a file. Idempotent per file contents."""
+        """Parse, chunk, embed and store a file. Idempotent per file contents.
+
+        All or nothing: a failure part-way removes the chunks already written. If the
+        process was killed before it could, the next upload sees fewer chunks than
+        ``total_chunks`` and starts again instead of reporting a duplicate.
+        """
         doc = parse_file(filename, data)
         with self._lock:
-            if self.has_document(doc.doc_id):
-                return IngestResult(document=self.get_document(doc.doc_id), duplicate=True)
+            stored = self._col.get(where={"doc_id": doc.doc_id}, include=["metadatas"])["metadatas"]
+            if stored:
+                if len(stored) >= stored[0].get("total_chunks", 0):
+                    return IngestResult(document=self.get_document(doc.doc_id), duplicate=True)
+                self._delete_chunks(doc.doc_id)
 
-            chunks = chunk_document(doc, chunk_size, chunk_overlap)
+            chunks = chunk_document(
+                doc, chunk_size, chunk_overlap, self.embedder.max_tokens, self.embedder.count_tokens
+            )
             added_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             for c in chunks:
-                c.metadata.update(num_pages=doc.num_pages, added_at=added_at)
+                c.metadata.update(num_pages=doc.num_pages, added_at=added_at, total_chunks=len(chunks))
 
-            for start in range(0, len(chunks), _BATCH):
-                batch = chunks[start : start + _BATCH]
-                texts = [c.text for c in batch]
-                self._col.add(
-                    ids=[c.id for c in batch],
-                    documents=texts,
-                    metadatas=[c.metadata for c in batch],
-                    embeddings=self.embedder.embed_documents(texts),
-                )
+            try:
+                for start in range(0, len(chunks), _BATCH):
+                    batch = chunks[start : start + _BATCH]
+                    texts = [c.text for c in batch]
+                    self._col.add(
+                        ids=[c.id for c in batch],
+                        documents=texts,
+                        metadatas=[c.metadata for c in batch],
+                        embeddings=self.embedder.embed_documents(texts),
+                    )
+            except BaseException:  # including Ctrl+C in the CLI
+                self._delete_chunks(doc.doc_id)
+                raise
             self._version += 1
         info = DocumentInfo(doc.doc_id, doc.filename, doc.num_pages, len(chunks), added_at)
         return IngestResult(document=info, duplicate=False)
@@ -146,9 +187,17 @@ class DocumentStore:
         with self._lock:
             if not self.has_document(doc_id):
                 return False
-            self._col.delete(where={"doc_id": doc_id})
-            self._version += 1
+            self._delete_chunks(doc_id)
             return True
+
+    def _delete_chunks(self, doc_id: str) -> None:
+        self._col.delete(where={"doc_id": doc_id})
+        self._version += 1
+
+    def drop(self) -> None:
+        """Delete the whole collection. The store can't be used afterwards."""
+        with self._lock:
+            self._client.delete_collection(self._col.name)
 
     def clear(self) -> None:
         with self._lock:
@@ -159,7 +208,14 @@ class DocumentStore:
 
     # ------------------------------------------------------------------ reads
     def all_chunks(self) -> list[Chunk]:
-        res = self._col.get(include=["documents", "metadatas"])
+        return self._chunks(None)
+
+    def document_chunks(self, doc_id: str) -> list[Chunk]:
+        """One document's chunks, in reading order."""
+        return sorted(self._chunks({"doc_id": doc_id}), key=lambda c: c.metadata["chunk"])
+
+    def _chunks(self, where: dict | None) -> list[Chunk]:
+        res = self._col.get(where=where, include=["documents", "metadatas"])
         return [
             Chunk(id=i, text=t, metadata=m)
             for i, t, m in zip(res["ids"], res["documents"], res["metadatas"])
@@ -169,8 +225,15 @@ class DocumentStore:
         n = self.count()
         if n == 0:
             return []
+        vector = self.embedder.embed_query(query)
+        if n == 1:  # too small for a saved index (see _INDEX), and it needs none
+            chunks = self._chunks(doc_filter(doc_ids))
+            return [
+                ScoredChunk(c, score=sum(a * b for a, b in zip(vector, self.embedder.embed_documents([c.text])[0])))
+                for c in chunks
+            ]
         res = self._col.query(
-            query_embeddings=[self.embedder.embed_query(query)],
+            query_embeddings=[vector],
             n_results=min(k, n),
             where=doc_filter(doc_ids),
             include=["documents", "metadatas", "distances"],

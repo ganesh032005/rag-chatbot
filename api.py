@@ -190,7 +190,7 @@ def create_app(
                 return
             answer = "".join(parts)
             sessions.append(sid, req.question, answer)
-            yield _sse("done", {"session_id": sid, "cited": sorted(cited_indices(answer))})
+            yield _sse("done", {"session_id": sid, "cited": sorted(cited_indices(answer, len(result.sources)))})
 
         return StreamingResponse(events(), media_type="text/event-stream")
 

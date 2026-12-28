@@ -23,6 +23,11 @@ DIM = 256
 class HashEmbedder:
     """Deterministic bag-of-words embeddings: similar words -> similar vectors, no model download."""
 
+    max_tokens = None
+
+    def count_tokens(self, text):
+        return len(text.split())
+
     def _vec(self, text: str) -> list[float]:
         v = [0.0] * DIM
         for tok in re.findall(r"[a-z0-9]+", text.lower()):

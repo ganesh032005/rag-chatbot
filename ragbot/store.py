@@ -6,6 +6,7 @@ the same file is a no-op instead of silently duplicating every chunk.
 """
 from __future__ import annotations
 
+import copy
 import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -21,6 +22,9 @@ _BATCH = 256
 
 
 class Embedder(Protocol):
+    max_tokens: int | None  # longest text the model reads in full; None = no limit
+
+    def count_tokens(self, text: str) -> int: ...
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
     def embed_query(self, text: str) -> list[float]: ...
 
@@ -32,6 +36,15 @@ class SentenceTransformerEmbedder:
         from sentence_transformers import SentenceTransformer
 
         self.model = SentenceTransformer(model_name)
+        # A private copy: tokenizers are not safe to share between a thread that
+        # counts (no truncation) and one that embeds a query (truncation on).
+        self._tokenizer = copy.deepcopy(self.model.tokenizer)
+        limit = self.model.max_seq_length
+        special = self._tokenizer.num_special_tokens_to_add()  # e.g. [CLS] and [SEP]
+        self.max_tokens = limit - special if limit else None
+
+    def count_tokens(self, text: str) -> int:
+        return len(self._tokenizer.encode(text, add_special_tokens=False, truncation=False, verbose=False))
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return self.model.encode(texts, normalize_embeddings=True, batch_size=32).tolist()
@@ -118,26 +131,40 @@ class DocumentStore:
 
     # ----------------------------------------------------------------- writes
     def ingest(self, filename: str, data: bytes, chunk_size: int = 1000, chunk_overlap: int = 200) -> IngestResult:
-        """Parse, chunk, embed and store a file. Idempotent per file contents."""
+        """Parse, chunk, embed and store a file. Idempotent per file contents.
+
+        All or nothing: a failure part-way removes the chunks already written. If the
+        process was killed before it could, the next upload sees fewer chunks than
+        ``total_chunks`` and starts again instead of reporting a duplicate.
+        """
         doc = parse_file(filename, data)
         with self._lock:
-            if self.has_document(doc.doc_id):
-                return IngestResult(document=self.get_document(doc.doc_id), duplicate=True)
+            stored = self._col.get(where={"doc_id": doc.doc_id}, include=["metadatas"])["metadatas"]
+            if stored:
+                if len(stored) >= stored[0].get("total_chunks", 0):
+                    return IngestResult(document=self.get_document(doc.doc_id), duplicate=True)
+                self._delete_chunks(doc.doc_id)
 
-            chunks = chunk_document(doc, chunk_size, chunk_overlap)
+            chunks = chunk_document(
+                doc, chunk_size, chunk_overlap, self.embedder.max_tokens, self.embedder.count_tokens
+            )
             added_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             for c in chunks:
-                c.metadata.update(num_pages=doc.num_pages, added_at=added_at)
+                c.metadata.update(num_pages=doc.num_pages, added_at=added_at, total_chunks=len(chunks))
 
-            for start in range(0, len(chunks), _BATCH):
-                batch = chunks[start : start + _BATCH]
-                texts = [c.text for c in batch]
-                self._col.add(
-                    ids=[c.id for c in batch],
-                    documents=texts,
-                    metadatas=[c.metadata for c in batch],
-                    embeddings=self.embedder.embed_documents(texts),
-                )
+            try:
+                for start in range(0, len(chunks), _BATCH):
+                    batch = chunks[start : start + _BATCH]
+                    texts = [c.text for c in batch]
+                    self._col.add(
+                        ids=[c.id for c in batch],
+                        documents=texts,
+                        metadatas=[c.metadata for c in batch],
+                        embeddings=self.embedder.embed_documents(texts),
+                    )
+            except BaseException:  # including Ctrl+C in the CLI
+                self._delete_chunks(doc.doc_id)
+                raise
             self._version += 1
         info = DocumentInfo(doc.doc_id, doc.filename, doc.num_pages, len(chunks), added_at)
         return IngestResult(document=info, duplicate=False)
@@ -146,9 +173,12 @@ class DocumentStore:
         with self._lock:
             if not self.has_document(doc_id):
                 return False
-            self._col.delete(where={"doc_id": doc_id})
-            self._version += 1
+            self._delete_chunks(doc_id)
             return True
+
+    def _delete_chunks(self, doc_id: str) -> None:
+        self._col.delete(where={"doc_id": doc_id})
+        self._version += 1
 
     def clear(self) -> None:
         with self._lock:

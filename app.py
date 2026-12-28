@@ -45,8 +45,8 @@ def export_markdown() -> str:
 def render_sources(sources: list[dict], answer: str, standalone: str | None = None) -> None:
     if not sources:
         return
-    cited = cited_indices(answer)
-    label = f"📎 Sources ({len(cited) or len(sources)} cited of {len(sources)} retrieved)"
+    cited = cited_indices(answer, len(sources))
+    label = f"📎 Sources ({len(cited)} cited of {len(sources)} retrieved)"
     with st.expander(label):
         if standalone:
             st.caption(f"🔎 Searched for: *{standalone}*")
@@ -114,7 +114,7 @@ with st.sidebar:
         hybrid = st.toggle("Hybrid search (BM25 + vectors)", settings.hybrid)
         rerank = st.toggle(
             "Cross-encoder reranking", settings.rerank,
-            help="More accurate ordering; downloads a ~90 MB model on first use.",
+            help="More accurate ordering, but slower on a CPU.",
         )
 
     c1, c2 = st.columns(2)

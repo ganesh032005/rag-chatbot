@@ -45,6 +45,14 @@ def test_upload_list_delete(client):
     assert len(client.get("/documents").json()) == 1
 
 
+def test_damaged_file_does_not_fail_the_other_uploads(client):
+    r = upload(client, ("ml.txt", ML_TEXT.encode()), ("broken.pdf", b"nope"), ("cooking.txt", COOKING_TEXT.encode()))
+    assert r.status_code == 201
+    results = r.json()["results"]
+    assert [x["status"] for x in results] == ["added", "error", "added"]
+    assert "damaged" in results[1]["error"]
+
+
 def test_upload_too_large(client):
     r = upload(client, ("big.txt", b"x " * 600_000))
     assert r.json()["results"][0]["status"] == "error"
@@ -81,6 +89,14 @@ def test_chat_stream_sse(client, llm):
     assert names[0] == "sources" and names[-1] == "done" and "token" in names
     assert "".join(d for n, d in events if n == "token") == "Lasso zeroes weights [1]."
     assert events[-1][1]["cited"] == [1]
+
+
+def test_made_up_citations_are_not_reported(client, llm):
+    upload(client, ("ml.txt", ML_TEXT.encode()))
+    llm.responses += ["Clustering [1][99].", "Clustering [1][99]."]
+    assert client.post("/chat", json={"question": "What is clustering?"}).json()["cited"] == [1]
+    body = client.post("/chat/stream", json={"question": "What is clustering?"}).text
+    assert json.loads(body.strip().split("data: ")[-1])["cited"] == [1]
 
 
 def test_chat_validation(client):

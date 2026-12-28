@@ -19,7 +19,7 @@ def make_llm(settings: Settings, model: str | None = None, temperature: float | 
             raise LLMConfigError("GROQ_API_KEY is not set. Add it to .env or the environment.")
         from langchain_groq import ChatGroq
 
-        return ChatGroq(model=model, temperature=temperature, api_key=settings.groq_api_key)
+        return ChatGroq(model=model, temperature=temperature, api_key=settings.groq_api_key, timeout=60, max_retries=2)
 
     if settings.llm_provider == "ollama":
         try:

@@ -108,7 +108,7 @@ class CrossEncoderReranker:
 
 @dataclass
 class RetrievalOptions:
-    top_k: int = 5
+    top_k: int = 8
     fetch_k: int = 20
     hybrid: bool = True
     rerank: bool = False

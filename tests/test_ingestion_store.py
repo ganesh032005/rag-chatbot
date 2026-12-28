@@ -4,7 +4,7 @@ import pytest
 from conftest import COOKING_TEXT, ML_TEXT, HashEmbedder, make_pdf
 
 from ragbot.ingestion import UnsupportedFileError, chunk_document, parse_file
-from ragbot.store import DocumentStore
+from ragbot.store import DocumentStore, open_client
 
 
 def test_pdf_pages_are_numbered():
@@ -132,6 +132,19 @@ def test_vector_search_filters_by_document(store):
     assert hits[0].chunk.metadata["doc_id"] == ml.doc_id
     scoped = store.vector_search("clustering groups data", 3, doc_ids=[cook.doc_id])
     assert scoped and all(h.chunk.metadata["doc_id"] == cook.doc_id for h in scoped)
+
+
+@pytest.mark.parametrize("text", [ML_TEXT, "clustering groups similar data"], ids=["several chunks", "one chunk"])
+def test_many_open_libraries_stay_searchable(tmp_path, text):
+    """Chroma lost small libraries once about 40 were open. See _INDEX in store.py."""
+    client = open_client(tmp_path)
+    stores = [DocumentStore(tmp_path, f"user_{i}", HashEmbedder(), client) for i in range(60)]
+    for i, s in enumerate(stores):
+        s.ingest("a.txt", f"{text} {i}".encode(), 200, 20)
+    for s in stores:
+        assert len(s.vector_search("clustering groups data", 3)) == min(3, s.count())
+    stores[0].ingest("b.txt", COOKING_TEXT.encode(), 60, 0)  # a library can still grow afterwards
+    assert "flour" in " ".join(h.chunk.text for h in stores[0].vector_search("flour water salt", 3))
 
 
 def test_empty_store_search(store):

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Protocol
 
 import chromadb
+from chromadb.api import ClientAPI
 from chromadb.config import Settings as ChromaSettings
 
 from .ingestion import Chunk, chunk_document, parse_file
@@ -85,14 +86,27 @@ def doc_filter(doc_ids: list[str] | None) -> dict | None:
     return {"doc_id": {"$in": list(doc_ids)}}
 
 
+# Write the search index to disk on every change. By default Chroma waits for 1,000 chunks, but it
+# also drops indexes from memory when many collections are open. A small library dropped before it
+# was saved can never be searched again ("Error creating hnsw segment reader: Nothing found on
+# disk", seen in 1.5.9 with 40 collections). 2 is the smallest value Chroma accepts, so
+# vector_search() handles a single chunk itself. tests/test_ingestion_store.py covers this.
+_INDEX = {"hnsw:space": "cosine", "hnsw:batch_size": 2, "hnsw:sync_threshold": 2}
+
+
+def open_client(persist_dir: Path | str) -> ClientAPI:
+    return chromadb.PersistentClient(path=str(persist_dir), settings=ChromaSettings(anonymized_telemetry=False))
+
+
 class DocumentStore:
-    def __init__(self, persist_dir: Path | str, collection_name: str, embedder: Embedder):
+    def __init__(
+        self, persist_dir: Path | str, collection_name: str, embedder: Embedder, client: ClientAPI | None = None
+    ):
+        """Pass ``client`` to open several stores in the same folder."""
         self.embedder = embedder
-        self._client = chromadb.PersistentClient(
-            path=str(persist_dir), settings=ChromaSettings(anonymized_telemetry=False)
-        )
+        self._client = client or open_client(persist_dir)
         self._col = self._client.get_or_create_collection(
-            collection_name, metadata={"hnsw:space": "cosine"}, embedding_function=None
+            collection_name, metadata=_INDEX, embedding_function=None
         )
         self._lock = threading.Lock()
         self._version = 0  # bumped on every write; lets caches (BM25) know to rebuild
@@ -180,6 +194,11 @@ class DocumentStore:
         self._col.delete(where={"doc_id": doc_id})
         self._version += 1
 
+    def drop(self) -> None:
+        """Delete the whole collection. The store can't be used afterwards."""
+        with self._lock:
+            self._client.delete_collection(self._col.name)
+
     def clear(self) -> None:
         with self._lock:
             ids = self._col.get()["ids"]
@@ -189,7 +208,14 @@ class DocumentStore:
 
     # ------------------------------------------------------------------ reads
     def all_chunks(self) -> list[Chunk]:
-        res = self._col.get(include=["documents", "metadatas"])
+        return self._chunks(None)
+
+    def document_chunks(self, doc_id: str) -> list[Chunk]:
+        """One document's chunks, in reading order."""
+        return sorted(self._chunks({"doc_id": doc_id}), key=lambda c: c.metadata["chunk"])
+
+    def _chunks(self, where: dict | None) -> list[Chunk]:
+        res = self._col.get(where=where, include=["documents", "metadatas"])
         return [
             Chunk(id=i, text=t, metadata=m)
             for i, t, m in zip(res["ids"], res["documents"], res["metadatas"])
@@ -199,8 +225,15 @@ class DocumentStore:
         n = self.count()
         if n == 0:
             return []
+        vector = self.embedder.embed_query(query)
+        if n == 1:  # too small for a saved index (see _INDEX), and it needs none
+            chunks = self._chunks(doc_filter(doc_ids))
+            return [
+                ScoredChunk(c, score=sum(a * b for a, b in zip(vector, self.embedder.embed_documents([c.text])[0])))
+                for c in chunks
+            ]
         res = self._col.query(
-            query_embeddings=[self.embedder.embed_query(query)],
+            query_embeddings=[vector],
             n_results=min(k, n),
             where=doc_filter(doc_ids),
             include=["documents", "metadatas", "distances"],

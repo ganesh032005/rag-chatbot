@@ -161,6 +161,13 @@ def test_stream_yields_answer(retriever):
     assert "".join(result.tokens) == "K-means [1]."
 
 
+def test_other_citation_brackets_are_normalised(retriever):
+    retriever.store.ingest("ml.txt", ML_TEXT.encode(), 200, 20)
+    pipeline = RAGPipeline(retriever, ScriptedLLM(responses=["K-means 【1】."] * 2))
+    assert pipeline.answer("clustering algorithm?").answer == "K-means [1]."
+    assert "".join(pipeline.stream("clustering algorithm?").tokens) == "K-means [1]."
+
+
 def test_cited_indices():
     assert cited_indices("a [1] b [2][3] c [12]", 12) == {1, 2, 3, 12}
     assert cited_indices("real [2], invented [9] and [0]", 5) == {2}
